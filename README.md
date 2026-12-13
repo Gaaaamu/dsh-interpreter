@@ -31,6 +31,8 @@ Generates an independent "Condensed View" summary block below each DSH response,
 ### 安装与使用
 
 #### 1. 安装
+支持 DSH `0.2.2-rc.3` 至 `0.3.x`（`engines.dsh`: `>=0.2.2-rc.3 <0.4.0-0`）。
+
 * **插件市场（推荐）**：打开 DSH，前往「设置」→「插件」→「市场」，搜索 `dsh-interpreter`（或「速览」），安装后按提示重载页面。
 * **手动安装**：在对应 Profile 的 `package.json` 中添加依赖并声明至 `dsh.profile.bundles`，随后重启 DSH：
   ```json
@@ -146,6 +148,8 @@ Models optimized for complex tasks often include extensive reasoning steps, veri
 ### Installation & Usage
 
 #### 1. Install
+Supports DSH `0.2.2-rc.3` through `0.3.x` (`engines.dsh`: `>=0.2.2-rc.3 <0.4.0-0`).
+
 * **Plugin Market (Recommended)**: Go to Settings → Plugins → Market, search for `dsh-interpreter`, install, and reload the page.
 * **Manual Installation**: Add the dependency to your profile's `package.json`, list it under `dsh.profile.bundles`, and restart DSH:
   ```json

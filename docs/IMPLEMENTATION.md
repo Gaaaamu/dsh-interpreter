@@ -93,6 +93,8 @@
 
 ## 实现
 
+`engines.dsh` 为 `>=0.2.2-rc.3 <0.4.0-0`。0.3.0-rc.1 下用到的宿主接口（`webServer.register` 与 `auth`、`llm.stream` 的分块与结束原因、`sessions.get` / `surface.nodes` / `eventAt` / `deriveEventMessage`、`configEditor.edit`、`conversation.chat.turnTail` 与 `shell.overlay` 两个 slot、`Modal` / `Button` 的属性）与 0.2.2 一致，无需改代码。
+
 ### Host 侧（`index.js`）
 
 注册四个本地路由，全部声明 `auth: 'required'`：准入由宿主 `webServer` 在 handler 之前完成（凭据缺失 401、来源不受信 403、无准入决策 503），handler 只处理已登录请求，也不读未通过请求的体；三个 POST 路由仅接受 `application/json`：
