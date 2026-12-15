@@ -9,6 +9,7 @@ import { apply, inject } from '../index.js'
 
 const LONG = 'x'.repeat(600)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
 
 /** The fields index.js declares `.volatile()` in its Config. */
 const LIVE_FIELDS = [
@@ -45,8 +46,9 @@ async function host(model, options = {}) {
   const row = { options: { config: { provider: 'p', model: 'm', ...options.config } } }
 
   /** Stand-in services every plugin instance shares. */
+  const defaultPeer = ownerPeer()
   const services = {
-    connection: {},
+    connection: options.connection ?? { admit: () => ({ peer: defaultPeer }) },
     fiber: { entry: row },
     get: (name) => (name === 'configEditor' ? editor : undefined),
     webServer: {
@@ -141,18 +143,22 @@ async function host(model, options = {}) {
   }
 
   /** Send one request; `res` can be closed to play a reader leaving. */
-  const send = (path, body, method = 'POST') => {
+  const send = (path, body, method = 'POST', requestOptions = {}) => {
     const req = new EventEmitter()
     req.method = method
-    req.headers = { 'content-type': 'application/json' }
+    req.headers = { 'content-type': 'application/json', ...requestOptions.headers }
     const res = new EventEmitter()
     res.writableEnded = false
     res.statusCode = 200
-    res.writeHead = () => {}
+    res.headers = {}
+    res.writeHead = (code, headers = {}) => {
+      res.statusCode = code
+      res.headers = headers
+    }
     const done = new Promise((resolve) => {
       res.end = (text) => {
         res.writableEnded = true
-        resolve(typeof text === 'string' ? JSON.parse(text) : { status: res.statusCode })
+        resolve(typeof text === 'string' && text !== '' ? JSON.parse(text) : { status: res.statusCode })
       }
     })
     const route = routes[path]
@@ -160,11 +166,15 @@ async function host(model, options = {}) {
     if (route === undefined) {
       res.statusCode = 404
       res.end()
-      return { done, res }
+      return { done, res, req }
     }
-    route.handler(req, res)
+    const peer = 'peer' in requestOptions
+      ? requestOptions.peer
+      : ('peer' in options ? options.peer : (options.connection === undefined ? defaultPeer : undefined))
+    route.handler(req, res, peer)
+    const bodyRead = req.listenerCount('data') > 0
     setImmediate(() => { req.emit('data', Buffer.from(JSON.stringify(body ?? {}))); req.emit('end') })
-    return { done, res }
+    return { done, res, req, bodyRead }
   }
   const rewrite = (body) => send('/interpreter/rewrite', body)
   const config = (body) => send('/interpreter/config', body)
@@ -199,6 +209,111 @@ test('every route asks the Host for the browser login', async () => {
     assert.equal(h.routes[path]?.kind, 'exact', path)
     assert.equal(h.routes[path]?.auth, 'required', path)
   }
+})
+
+test('older hosts without automatic route auth enforce connection.admit before reading any body', async () => {
+  let decision = { rejection: 401 }
+  const h = await host(answers('ok'), {
+    connection: { admit: () => decision },
+  })
+  h.setLog([answer()])
+
+  for (const rejection of [401, 403]) {
+    decision = { rejection }
+    for (const [path, method, body] of [
+      ['/interpreter/models', 'GET', undefined],
+      ['/interpreter/config', 'GET', undefined],
+      ['/interpreter/config', 'POST', { mode: 'global' }],
+      ['/interpreter/rewrite', 'POST', { sessionId: 's', seq: 1 }],
+      ['/interpreter/probe', 'POST', { sessionId: 's', seq: 1 }],
+    ]) {
+      const attempt = h.send(path, body, method)
+      assert.equal(attempt.bodyRead, false, `${rejection} ${method} ${path} must not read body`)
+      assert.deepEqual(await attempt.done, { status: rejection }, `${rejection} ${method} ${path}`)
+      assert.equal(attempt.res.statusCode, rejection)
+      assert.equal(attempt.res.headers['cache-control'], 'no-store')
+    }
+  }
+  assert.equal(h.state.calls, 0)
+  assert.equal(h.state.saves, 0)
+
+  decision = { peer: ownerPeer() }
+  assert.equal((await h.send('/interpreter/models', undefined, 'GET').done).status, 'ok')
+  assert.equal((await h.send('/interpreter/config', undefined, 'GET').done).status, 'ok')
+  assert.equal((await h.config({ mode: 'global' }).done).status, 'ok')
+  assert.equal((await h.probe({ sessionId: 's', seq: 1 }).done).status, 'ok')
+  assert.equal((await h.rewrite({ sessionId: 's', seq: 1 }).done).status, 'ok')
+  assert.equal(h.state.calls, 1)
+  assert.equal(h.state.saves, 1)
+  await h.cleanup()
+})
+
+test('an aborted or non-owner peer is refused whether passed by webServer or connection.admit', async () => {
+  const aborted = new AbortController()
+  aborted.abort()
+  const deadPeer = { principal: { kind: 'owner' }, signal: aborted.signal }
+  const guestPeer = { principal: { kind: 'share-viewer', shareId: 'sh' }, signal: new AbortController().signal }
+
+  // Modern host: webServer supplies the 3rd-arg peer directly.
+  let admitCalls = 0
+  const modern = await host(answers('ok'), {
+    connection: { admit: () => { admitCalls += 1; return { peer: ownerPeer() } } },
+    peer: ownerPeer(),
+  })
+  modern.setLog([answer()])
+  assert.equal((await modern.rewrite({ sessionId: 's', seq: 1 }).done).status, 'ok')
+  assert.equal(admitCalls, 0)
+  assert.deepEqual(await modern.send('/interpreter/rewrite', { sessionId: 's', seq: 1 }, 'POST', { peer: deadPeer }).done, { status: 401 })
+  assert.deepEqual(await modern.send('/interpreter/config', { mode: 'global' }, 'POST', { peer: guestPeer }).done, { status: 403 })
+  assert.equal(modern.state.calls, 1)
+  assert.equal(modern.state.saves, 0)
+  await modern.cleanup()
+
+  // Older host: connection.admit returns the peer.
+  let admission = { peer: deadPeer }
+  const legacy = await host(answers('ok'), { connection: { admit: () => admission } })
+  assert.deepEqual(await legacy.send('/interpreter/models', undefined, 'GET').done, { status: 401 })
+  admission = { peer: guestPeer }
+  assert.deepEqual(await legacy.send('/interpreter/models', undefined, 'GET').done, { status: 403 })
+  await legacy.cleanup()
+})
+
+test('legacy hosts exposing only connection.requestRejection still enforce admission', async () => {
+  let rejection = 403
+  const h = await host(answers('ok'), {
+    connection: { requestRejection: () => rejection },
+  })
+  h.setLog([answer()])
+  const refused = h.send('/interpreter/rewrite', { sessionId: 's', seq: 1 }, 'POST')
+  assert.equal(refused.bodyRead, false)
+  assert.deepEqual(await refused.done, { status: 403 })
+  assert.equal(refused.res.headers['cache-control'], 'no-store')
+  assert.equal(h.state.calls, 0)
+
+  rejection = undefined
+  assert.equal((await h.rewrite({ sessionId: 's', seq: 1 }).done).status, 'ok')
+  assert.equal(h.state.calls, 1)
+  await h.cleanup()
+})
+
+test('hosts without webServer peer or connection admission fail closed with 503', async () => {
+  const h = await host(answers('ok'), { connection: {} })
+  h.setLog([answer()])
+  for (const [path, method, body] of [
+    ['/interpreter/models', 'GET', undefined],
+    ['/interpreter/config', 'GET', undefined],
+    ['/interpreter/config', 'POST', { mode: 'global' }],
+    ['/interpreter/rewrite', 'POST', { sessionId: 's', seq: 1 }],
+    ['/interpreter/probe', 'POST', { sessionId: 's', seq: 1 }],
+  ]) {
+    const attempt = h.send(path, body, method)
+    assert.equal(attempt.bodyRead, false, `503 ${method} ${path} must not read body`)
+    assert.deepEqual(await attempt.done, { status: 503 })
+    assert.equal(attempt.res.headers['cache-control'], 'no-store')
+  }
+  assert.equal(h.state.calls, 0)
+  assert.equal(h.state.saves, 0)
+  await h.cleanup()
 })
 
 test('an answer the reader stopped is not rewritten unasked', async () => {

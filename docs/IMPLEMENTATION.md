@@ -93,11 +93,15 @@
 
 ## 实现
 
-`engines.dsh` 为 `>=0.2.2-rc.3 <0.4.0-0`。0.3.0-rc.1 下用到的宿主接口（`webServer.register` 与 `auth`、`llm.stream` 的分块与结束原因、`sessions.get` / `surface.nodes` / `eventAt` / `deriveEventMessage`、`configEditor.edit`、`conversation.chat.turnTail` 与 `shell.overlay` 两个 slot、`Modal` / `Button` 的属性）与 0.2.2 一致，无需改代码。
+`engines.dsh` 为 `>=0.2.2-rc.3 <0.4.0-0`。其中 `0.2.3-alpha.1` 至 `0.3.x` 的 `webServer` 原生支持 `auth: 'required'` 自动路由鉴权并向 handler 传入已认证的 `peer`；`0.2.2-rc.3` 至 `0.2.2-rc.5` 的 `webServer` 忽略 `auth` 字段且不传 `peer`，由 handler 入口调用 `ctx.connection.admit(req)` 完成同等准入校验。其余宿主接口（`llm.stream`、`sessions.get` / `surface.nodes` / `eventAt` / `deriveEventMessage`、`configEditor.edit`、`conversation.chat.turnTail` 与 `shell.overlay`、`Modal` / `Button`）在 0.2.2 至 0.3.x 间保持一致。
 
 ### Host 侧（`index.js`）
 
-注册四个本地路由，全部声明 `auth: 'required'`：准入由宿主 `webServer` 在 handler 之前完成（凭据缺失 401、来源不受信 403、无准入决策 503），handler 只处理已登录请求，也不读未通过请求的体；三个 POST 路由仅接受 `application/json`：
+注册四个本地路由，全部声明 `auth: 'required'` 并在 handler 入口以 `admitted(req, res, peer)` 兜底校验（位于读取请求体之前，拒绝响应均带 `Cache-Control: no-store`）：
+
+- 在 DSH `>=0.2.3-alpha.1`（含 `0.3.x`）上，宿主 `webServer` 在 handler 之前先完成来源与凭据准入（缺凭据 401、来源不受信 403、无准入决策 503）并传入实时 `peer`；handler 入口再核验 `peer` 未中止且 `principal.kind === 'owner'`（非 owner 拒绝 403）。
+- 在 DSH `0.2.2-rc.3`–`0.2.2-rc.5` 上，宿主 `webServer` 不传 `peer`，handler 入口调用 `ctx.connection.admit(req)`（兼容 `requestRejection`）执行 Host/Origin 与会话校验，未通过时直接返回对应状态码而不读请求体；若宿主既未传入 `peer` 也未提供准入接口，则 fail-closed 返回 503。
+- 三个 POST 路由仅接受 `application/json`：
 
 - `POST /interpreter/rewrite`：按事件的 `data.turn` 与 `turn/start` 在当前轮次内提取落盘的 assistant 文本（不跨轮借用），经并发限流器（上限 2）调用 `ctx.llm.stream` 改写。流以 `stop` 以外的原因结束一律判为失败且不缓存。缓存键为 `${provider}/${model}/${length}/${language}@${revision}:${sessionId}:${seq}`（最多 500 条）；同一轮并发请求共享单次调用，仅当全部等待者断开连接才中止上游流。自动请求（`auto: true`）会额外检查 `interrupted`、`autoSince`（取 `startedAt` 与配置 `autoSince` 较大值）及当日 token 限额（`skip: budget`）。
 - `POST /interpreter/probe`：读取同一份轮次日志判断是否满足正文存在与 `minChars`–`maxChars` 区间，返回 `ok` 或 `too-short` / `too-long` / `no-answer`；不调模型、不进缓存、不看 `autoSince`。

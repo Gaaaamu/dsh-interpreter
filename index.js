@@ -707,17 +707,61 @@ export function apply(ctx, config) {
     return kept
   }
 
+  /** Refuse an unauthenticated or untrusted request before any body is read. */
+  function refuse(res, status) {
+    res.writeHead(status, { 'cache-control': 'no-store' })
+    res.end()
+    return false
+  }
+
+  /**
+   * Ensure one request carries an admitted live owner Peer before reading its
+   * body or touching Session/config state.
+   *
+   * On DSH >=0.2.3-alpha.1, `webServer` enforces `auth: 'required'` before the
+   * handler runs and supplies the admitted `PeerScope` as the third argument.
+   * On older hosts (0.2.2-rc.3..0.2.2-rc.5) `webServer` ignores `auth` and
+   * omits `peer`; there we ask `ctx.connection.admit(req)` (present across
+   * 0.2.2-rc.3..0.3.x, with `requestRejection` as legacy fallback) to enforce
+   * Host/Origin and session checks, failing closed with 503 if no host
+   * admission API is available.
+   */
+  function admitted(req, res, peer) {
+    let activePeer = peer
+    if (activePeer === undefined || activePeer === null) {
+      const connection = ctx.connection
+      if (typeof connection?.admit === 'function') {
+        const admission = connection.admit(req)
+        if (admission !== null && typeof admission === 'object' && 'peer' in admission && admission.peer !== undefined && admission.peer !== null) {
+          activePeer = admission.peer
+        } else {
+          return refuse(res, typeof admission?.rejection === 'number' ? admission.rejection : 401)
+        }
+      } else if (typeof connection?.requestRejection === 'function') {
+        const rejection = connection.requestRejection(req)
+        return rejection === undefined ? true : refuse(res, typeof rejection === 'number' ? rejection : 401)
+      } else {
+        return refuse(res, 503)
+      }
+    }
+    if (activePeer.signal?.aborted) return refuse(res, 401)
+    if (activePeer.principal !== undefined && activePeer.principal?.kind !== 'owner') return refuse(res, 403)
+    return true
+  }
+
   /**
    * The page reads the model list and the model in force. Every route here
-   * declares `auth: 'required'`: these handlers read a Session's text and change
-   * this profile's settings, so the Host refuses a request without the browser's
-   * login before any handler runs, and its source check covers Host/Origin.
+   * declares `auth: 'required'` for DSH >=0.2.3-alpha.1 and also guards its
+   * handler entry with {@link admitted} so older hosts (0.2.2-rc.3..0.2.2-rc.5)
+   * without automatic route authentication still enforce Host/Origin and
+   * session checks before any request body is read.
    */
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: MODELS_PATH,
     auth: 'required',
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
+      if (!admitted(req, res, peer)) return
       if (req.method !== 'GET') {
         reply(res, 405, { status: 'error', message: 'GET only' })
         return
@@ -737,7 +781,8 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: CONFIG_PATH,
     auth: 'required',
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
+      if (!admitted(req, res, peer)) return
       if (req.method === 'GET') {
         const options = settings()
         reply(res, 200, {
@@ -884,7 +929,8 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: ROUTE_PATH,
     auth: 'required',
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
+      if (!admitted(req, res, peer)) return
       if (req.method !== 'POST') {
         reply(res, 405, { status: 'error', message: 'POST only' })
         return
@@ -925,7 +971,8 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: PROBE_PATH,
     auth: 'required',
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
+      if (!admitted(req, res, peer)) return
       if (req.method !== 'POST') {
         reply(res, 405, { status: 'error', message: 'POST only' })
         return
